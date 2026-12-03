@@ -182,7 +182,7 @@
     "content_version": "0.8.0",
     "demo_source": "docs/demo-results.json",
     "visual_direction": "neon-particle",
-    "content_baseline": "a40b182"
+    "content_baseline": "23e7e82"
   },
   "scene": {
     "kind": "neon-graph",
