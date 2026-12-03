@@ -492,3 +492,78 @@ def test_init_unclassifiable_input_fails_clean(tmp_path: Path):
         )
         assert "Traceback" not in res.output, (bad, res.output)
         assert res.output.strip() != "", bad
+
+
+# --------------------------------------------------------------------------- #
+# v0.8.0: init fails clean on structurally invalid graph input                 #
+# --------------------------------------------------------------------------- #
+
+
+def test_init_structurally_invalid_graph_fails_clean(tmp_path: Path):
+    """A document that parses as JSON but has the wrong SHAPE must hit the same
+    clean user-error path as malformed JSON (one line + exit 2), not a raw
+    AttributeError traceback with exit 1. Regression for
+    fix-init-structural-input: load_graphify_json called ``.get()`` on the top
+    level and on every nodes/links entry without checking the type."""
+    from typer.testing import CliRunner
+
+    import dirtygraph.cli as cli_mod
+
+    cases = {
+        "top_list.json": [],
+        "nodes_scalar.json": {"nodes": "abc"},
+        "nodes_ints.json": {"nodes": [1, 2]},
+        "links_arrays.json": {
+            "nodes": [{"id": "a", "source_file": "a.py"}],
+            "links": [["a", "b"]],
+        },
+    }
+
+    runner = CliRunner()
+    for name, doc in cases.items():
+        bad = tmp_path / name
+        bad.write_text(json.dumps(doc), encoding="utf-8")
+        res = runner.invoke(cli_mod.app, ["init", str(bad)])
+        assert res.exit_code == 2, (name, res.output, res.exception)
+        # typer.Exit(2) surfaces as SystemExit(2); an AttributeError would not.
+        assert res.exception is None or isinstance(res.exception, SystemExit), (
+            name, res.exception
+        )
+        assert "Traceback" not in res.output, (name, res.output)
+        assert "cannot load graph:" in res.output, (name, res.output)
+
+
+def test_init_unreadable_crg_store_fails_clean(tmp_path: Path):
+    """A non-database ``*.db``, an empty ``.code-review-graph/`` dir, and a
+    SQLite store whose nodes table has no path column are user error: one line
+    + exit 2. Regression for fix-init-structural-input: init only caught
+    ValueError, so sqlite3.DatabaseError, the resolver's FileNotFoundError and
+    the old ``row[path_col]`` KeyError all surfaced as tracebacks with exit 1.
+    """
+    from typer.testing import CliRunner
+
+    import dirtygraph.cli as cli_mod
+
+    not_a_db = tmp_path / "fake.db"
+    not_a_db.write_text("not a database at all", encoding="utf-8")
+
+    empty_store = tmp_path / "empty" / ".code-review-graph"
+    empty_store.mkdir(parents=True)
+
+    bad_schema = tmp_path / "bad" / ".code-review-graph"
+    bad_schema.mkdir(parents=True)
+    conn = sqlite3.connect(bad_schema / "graph.db")
+    conn.execute("CREATE TABLE nodes (qualified_name TEXT, kind TEXT)")
+    conn.execute("CREATE TABLE edges (source_qualified TEXT, target_qualified TEXT)")
+    conn.commit()
+    conn.close()
+
+    runner = CliRunner()
+    for bad in (not_a_db, empty_store, bad_schema):
+        res = runner.invoke(cli_mod.app, ["init", str(bad)])
+        assert res.exit_code == 2, (bad, res.output, res.exception)
+        assert res.exception is None or isinstance(res.exception, SystemExit), (
+            bad, res.exception
+        )
+        assert "Traceback" not in res.output, (bad, res.output)
+        assert "cannot load graph:" in res.output, (bad, res.output)

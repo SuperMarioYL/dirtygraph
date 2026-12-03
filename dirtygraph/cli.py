@@ -205,7 +205,14 @@ def add(
     """
     base = root.resolve()
     store = Store.load(base) if Store.exists(base) else Store(root=base)
-    rel = _as_relative(source, base)
+    # Identify the file by on-disk identity, not by spelling: a graph may record
+    # the same source as "./src/x.py" or an absolute path. Reusing an existing
+    # stored spelling keeps one path row per file, and matching siblings through
+    # the same resolver makes the pending-edit guard below cover them too (a
+    # spelling mismatch used to hide the sibling and let the fresh hash advance
+    # a checkpoint past un-re-derived content).
+    tracked = _resolve_tracked(store, source)
+    rel = next(iter(sorted(tracked))) if tracked else _as_relative(source, base)
     # Hash ONLY the new source so a later status fires on a real edit. A full
     # tree scan here would re-read every tracked file on each add — O(N) per
     # node and O(N**2) for scripted node-by-node construction. The m5
@@ -221,7 +228,10 @@ def add(
     # In that case the new node joins the pending closure with the recorded
     # (stale) hash instead, and the next successful rederive checkpoints the
     # whole path together (one-recorded-hash-per-path stays intact).
-    siblings = [e for e in store.nodes_for_path(rel) if e.node_id != node_id]
+    siblings = [
+        e for e in store
+        if e.node_id != node_id and e.source_path in tracked
+    ]
     if any(s.content_hash != new_hash for s in siblings):
         recorded = store.recorded_hash(rel)
         store.add(
@@ -598,7 +608,6 @@ def watch(
 
     base = root.resolve()
     store = _open_store(base)
-    graph = _build_depgraph(store, base)
 
     impl = None
     if rederive:
@@ -646,6 +655,12 @@ def watch(
                 changed = state["changed"]
                 state["changed"] = set()
                 reloaded = Store.load(base)
+                # Rebuild the propagation graph from the reloaded sidecar: nodes
+                # and edges registered since the watcher started (add / link /
+                # init in another shell) must shape this cycle's closure, not the
+                # snapshot taken at start — a stale graph silently under-marks
+                # the dependents of a change.
+                graph = _build_depgraph(reloaded, base)
                 fired = [Path(p) for p in changed]
                 current = _targeted_current_hashes(reloaded, base, fired)
                 # Only the fired (re-hashed) paths are verified this cycle;

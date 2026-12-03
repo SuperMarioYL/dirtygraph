@@ -58,7 +58,6 @@ __all__ = [
     "load_crg_sqlite",
     "CRG_DIRNAME",
 ]
-
 # code-review-graph keeps its SQLite store under this directory next to the repo.
 CRG_DIRNAME = ".code-review-graph"
 
@@ -170,6 +169,26 @@ def _first_present(d: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[str]:
     return None
 
 
+def _graphify_section(value: Any, what: str, path: Path) -> List[Dict[str, Any]]:
+    """Validate one graphify ``nodes``/``links`` section.
+
+    A JSON document that parses but has the wrong shape is user error, not a
+    crash: raise ``ValueError`` with the offending index so ``init`` can print a
+    one-line message and exit 2 (the same contract as malformed JSON). A single
+    malformed entry must not be silently skipped — that would drop provenance.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"malformed graphify graph at {path}: {what} must be a list")
+    for index, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"malformed graphify graph at {path}: {what}[{index}] must be an object"
+            )
+    return value
+
+
 def load_graphify_json(path: os.PathLike[str] | str) -> LoadedGraph:
     """Load a graphify NetworkX node-link ``graph.json``.
 
@@ -180,8 +199,12 @@ def load_graphify_json(path: os.PathLike[str] | str) -> LoadedGraph:
     """
     p = Path(path)
     data = json.loads(p.read_text(encoding="utf-8"))
-    raw_nodes = data.get("nodes", [])
-    raw_links = data.get("links", data.get("edges", []))
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"malformed graphify graph at {p}: top level must be a JSON object"
+        )
+    raw_nodes = _graphify_section(data.get("nodes"), "nodes", p)
+    raw_links = _graphify_section(data.get("links", data.get("edges")), "links", p)
 
     nodes: List[NodeRecord] = []
     known: set[str] = set()
@@ -250,20 +273,41 @@ def load_crg_sqlite(path: os.PathLike[str] | str) -> LoadedGraph:
     names are probed via PRAGMA so minor schema drift (``id`` vs ``qualified_name``
     as the key) is tolerated. Edges are oriented to ``dependency -> dependent``.
     """
-    db = _resolve_crg_db(path)
+    try:
+        db = _resolve_crg_db(path)
+    except FileNotFoundError as exc:
+        # An empty/foreign `.code-review-graph` directory classifies as CRG but
+        # holds no store; that is user error for `init`, not a crash.
+        raise ValueError(str(exc)) from None
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         node_cols = _table_columns(conn, "nodes")
-        id_col = "qualified_name" if "qualified_name" in node_cols else "id"
+        if not node_cols:
+            raise ValueError(
+                f"code-review-graph store at {db} has no 'nodes' table"
+            )
+        id_col = next(
+            (c for c in ("qualified_name", "id") if c in node_cols), None
+        )
+        if id_col is None:
+            raise ValueError(
+                f"code-review-graph nodes table at {db} has no id/qualified_name column"
+            )
         label_col = (
             "name" if "name" in node_cols
             else ("qualified_name" if "qualified_name" in node_cols else id_col)
         )
-        path_col = "file_path" if "file_path" in node_cols else "source_file"
+        path_col = next(
+            (c for c in ("file_path", "source_file") if c in node_cols), None
+        )
+        if path_col is None:
+            raise ValueError(
+                f"code-review-graph nodes table at {db} has no file_path/source_file column"
+            )
 
         nodes: List[NodeRecord] = []
-        for row in conn.execute(f"SELECT * FROM nodes"):
+        for row in conn.execute("SELECT * FROM nodes"):
             node_id = row[id_col]
             if node_id is None:
                 continue
@@ -276,14 +320,22 @@ def load_crg_sqlite(path: os.PathLike[str] | str) -> LoadedGraph:
             )
 
         edge_cols = _table_columns(conn, "edges")
-        src_col = "source_qualified" if "source_qualified" in edge_cols else "source"
-        tgt_col = "target_qualified" if "target_qualified" in edge_cols else "target"
+        src_col = next(
+            (c for c in ("source_qualified", "source") if c in edge_cols), None
+        )
+        tgt_col = next(
+            (c for c in ("target_qualified", "target") if c in edge_cols), None
+        )
+        if src_col is None or tgt_col is None:
+            raise ValueError(
+                f"code-review-graph store at {db} has no usable edges source/target columns"
+            )
         kind_col = "kind" if "kind" in edge_cols else (
             "relation" if "relation" in edge_cols else None
         )
 
         edges: List[Tuple[str, str, Optional[str]]] = []
-        for row in conn.execute(f"SELECT * FROM edges"):
+        for row in conn.execute("SELECT * FROM edges"):
             src = row[src_col]
             tgt = row[tgt_col]
             if src is None or tgt is None:
@@ -292,6 +344,13 @@ def load_crg_sqlite(path: os.PathLike[str] | str) -> LoadedGraph:
             rel_norm = str(relation).upper() if relation else None
             oriented = _orient(str(src), str(tgt), rel_norm)
             edges.append((oriented[0], oriented[1], relation if relation else None))
+    except sqlite3.DatabaseError as exc:
+        # A non-database file with a .db/.sqlite suffix (or a corrupt store)
+        # reaches here. Surface it as user error so init prints one line and
+        # exits 2 instead of rendering a traceback.
+        raise ValueError(
+            f"not a readable code-review-graph SQLite store at {db}: {exc}"
+        ) from None
     finally:
         conn.close()
 

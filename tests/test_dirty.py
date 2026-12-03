@@ -1129,3 +1129,180 @@ def test_closure_excludes_sidecar_less_propagation_nodes(tmp_path: Path):
     _write(src / "a.py", "# edited a again\n")
     result2 = compute_dirty_closure(store, graph2)
     assert result2.closure == {"A", "B"}  # B reached through GHOST, GHOST excluded
+
+
+# --------------------------------------------------------------------------- #
+# v0.8.0: add resolves shared sources by identity + watch rebuilds the graph   #
+# --------------------------------------------------------------------------- #
+
+
+def test_add_cli_matches_shared_source_under_alternate_spelling(tmp_path: Path):
+    """`dirtygraph add` must identify a tracked source by the file it resolves
+    to, not by the spelling the sidecar stores. Regression for
+    fix-add-shared-source-spelling: a graphify graph records "./src/auth.py"
+    verbatim; `add Y src/auth.py` looked up siblings under the canonical
+    "src/auth.py", found none, and stamped the fresh hash — so Y was born clean
+    and never re-derived for the pending edit (the v0.6.0 loss class, reachable
+    whenever the spellings differ)."""
+    from typer.testing import CliRunner
+
+    import dirtygraph.cli as cli_mod
+    from dirtygraph.store import hash_file
+
+    src = tmp_path / "src"
+    src.mkdir()
+    _write(src / "auth.py", "# auth\n")
+    graph = tmp_path / "graph.json"
+    graph.write_text(
+        json.dumps(
+            {
+                "directed": True,
+                "multigraph": False,
+                "graph": {},
+                "nodes": [{"id": "auth", "source_file": "./src/auth.py"}],
+                "links": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    runner = CliRunner()
+    res = runner.invoke(cli_mod.app, ["init", str(graph)])
+    assert res.exit_code == 0, res.output
+    stale = Store.load(tmp_path).recorded_hash("./src/auth.py")
+
+    # Pending edit on the shared source, then register a second node for it
+    # through the canonical spelling.
+    _write(src / "auth.py", "# auth EDITED\n")
+    fresh = hash_file(src / "auth.py")
+    assert fresh != stale
+    res2 = runner.invoke(
+        cli_mod.app, ["add", "Y", str(src / "auth.py"), "--root", str(tmp_path)]
+    )
+    assert res2.exit_code == 0, res2.output
+
+    reloaded = Store.load(tmp_path)
+    # One spelling for the file, and Y joins the pending closure STALE.
+    assert {e.source_path for e in reloaded} == {"./src/auth.py"}
+    assert reloaded.get("Y").content_hash == stale
+    assert reloaded.get("auth").content_hash == stale
+
+    graph_obj = DepGraph.from_edges(list(reloaded.node_ids), [])
+    result = mark_dirty(reloaded, graph_obj, persist=False)
+    assert result.changed_paths == {"./src/auth.py"}
+    assert set(reloaded.dirty_nodes()) == {"auth", "Y"}
+    rd = rederive(
+        reloaded, graph_obj, callable_adapter(lambda n: n.node_id), persist=True
+    )
+    assert set(rd.rederived) == {"auth", "Y"}
+    final = Store.load(tmp_path)
+    assert final.recorded_hash("./src/auth.py") == fresh
+    assert final.dirty_nodes() == []
+
+    # Clean-tree counterpart: the alternate-spelling add invents no change.
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    _write(clean / "c.py", "# stable\n")
+    clean_graph = clean / "graph.json"
+    clean_graph.write_text(
+        json.dumps(
+            {
+                "directed": True,
+                "multigraph": False,
+                "graph": {},
+                "nodes": [{"id": "C", "source_file": "./c.py"}],
+                "links": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert runner.invoke(cli_mod.app, ["init", str(clean_graph)]).exit_code == 0
+    assert (
+        runner.invoke(
+            cli_mod.app, ["add", "D", str(clean / "c.py"), "--root", str(clean)]
+        ).exit_code
+        == 0
+    )
+    clean_store = Store.load(clean)
+    assert {e.source_path for e in clean_store} == {"./c.py"}
+    assert clean_store.recorded_hash("./c.py") == hash_file(clean / "c.py")
+    assert clean_store.changed_paths() == set()
+
+
+def test_watch_picks_up_graph_registered_after_start(tmp_path: Path, monkeypatch):
+    """`watch` must rebuild the propagation graph from the reloaded sidecar on
+    each debounce cycle. Regression for fix-watch-stale-graph: the graph was
+    built once at start, so a node/edge registered while watching (add / link
+    in another shell) was invisible and a change to the upstream source
+    under-marked its new dependents."""
+    from typer.testing import CliRunner
+
+    import dirtygraph.cli as cli_mod
+    from dirtygraph.store import hash_file
+
+    _write(tmp_path / "a.py", "# a\n")
+    _write(tmp_path / "b.py", "# b\n")
+    store = Store(root=tmp_path)
+    store.add("A", "a.py")
+    store.stamp_hashes(store.compute_hashes())
+    store.save()
+    cli_mod._save_edges(tmp_path, [])
+
+    class _Event:
+        is_directory = False
+
+        def __init__(self, src: str) -> None:
+            self.src_path = src
+
+    class _Observer:
+        def __init__(self) -> None:
+            self.handler = None
+
+        def schedule(self, handler, path, recursive=True):  # noqa: ARG002
+            self.handler = handler
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def join(self) -> None:
+            pass
+
+    observer = _Observer()
+
+    class _Clock:
+        """Deterministic clock: one debounce cycle per sleep, no wall-clock wait."""
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        def monotonic(self) -> float:
+            return float(self.n)
+
+        def sleep(self, _seconds: float) -> None:
+            self.n += 1
+            if self.n == 1:
+                # Another shell registers B and links A -> B while watch runs.
+                live = Store.load(tmp_path)
+                live.add("B", "b.py", content_hash=hash_file(tmp_path / "b.py"))
+                live.save()
+                cli_mod._save_edges(tmp_path, [("A", "B", None)])
+                _write(tmp_path / "a.py", "# a EDITED\n")
+                observer.handler.on_any_event(_Event(str(tmp_path / "a.py")))
+            elif self.n >= 6:
+                raise KeyboardInterrupt
+
+    import watchdog.observers as observers_mod
+
+    monkeypatch.setattr(observers_mod, "Observer", lambda: observer)
+    monkeypatch.setattr(cli_mod, "time", _Clock())
+
+    res = CliRunner().invoke(
+        cli_mod.app, ["watch", "--root", str(tmp_path), "--debounce", "0.01"]
+    )
+    assert res.exit_code == 0, res.output
+    # B is reachable from the changed A in edges.json -> both are dirty.
+    assert "2 dirty of 2" in res.output
+    assert set(Store.load(tmp_path).dirty_nodes()) == {"A", "B"}
